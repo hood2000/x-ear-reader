@@ -25,13 +25,13 @@ object TextCleaner {
 
     // 常见 X 界面杂音与按钮文案
     private val uiNoiseRegex = Regex(
-        """^(\d+[smhd]|\d+(\.\d+)?[KMB]|Ad|Promoted|Show more|Show this thread|Translate post|Translated from.*|Reposted|Follow|Following|Subscribe|View quotes|Post your reply|Who can reply\??|Replying to .*|Discover more|Relevant people|What's happening|Search X|Posts|Replies|Highlights|Media|Likes)$""",
+        """^(\d+[smhd]|\d+(\.\d+)?[KMB]|Post|Ad|Promoted|Show more|Show this thread|Translate post|Translated from.*|Reposted|Follow|Following|Subscribe|View quotes|Post your reply|Who can reply\??|Replying to .*|Discover more|Relevant people|What's happening|Search X|Posts|Replies|Highlights|Media|Likes|For you|Following)$""",
         RegexOption.IGNORE_CASE
     )
 
     fun isNoiseNode(raw: String): Boolean {
         val text = raw.trim()
-        if (text.length < 10) return true
+        if (text.length < 6) return true
         if (uiNoiseRegex.matches(text)) return true
         if (detailTimestampRegex.matches(text)) return true
         if (viewsOrStatsRegex.matches(text)) return true
@@ -41,7 +41,7 @@ object TextCleaner {
             return true
         }
         val letterCount = text.count { it.isLetter() }
-        if (letterCount < 6) return true
+        if (letterCount < 4) return true
         return false
     }
 

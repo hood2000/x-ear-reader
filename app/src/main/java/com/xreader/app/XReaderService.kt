@@ -38,13 +38,13 @@ class XReaderService : AccessibilityService() {
     private var autoScrollJob: Job? = null
     private var translateJob: Job? = null
 
-    private val speeds = listOf(0.8f, 0.9f, 1.0f, 1.15f)
+    // 默认 1.15x，提供更流畅的语速档位
+    private val speeds = listOf(1.0f, 1.15f, 1.3f, 1.5f, 0.85f)
     private var speedIndex = 1
 
     private var autoPageEnabled = true
     private var isContinuousReading = false
 
-    // 有序播放列表与当前索引（支持自由切上一条 / 下一条）
     private val playlist = mutableListOf<String>()
     private var currentIndex = -1
 
@@ -52,6 +52,7 @@ class XReaderService : AccessibilityService() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         ttsEngine = TtsEngine(this)
+        ttsEngine.speed = speeds[speedIndex]
 
         showFloatingControls()
         initSubtitleCard()
@@ -74,7 +75,6 @@ class XReaderService : AccessibilityService() {
         }
     }
 
-    /** 开始或继续逐条连读 */
     private fun startContinuousReading() {
         isContinuousReading = true
         enqueueScreenTweets()
@@ -85,7 +85,6 @@ class XReaderService : AccessibilityService() {
             return
         }
 
-        // 如果还没读过，从第 0 条开始；如果刚停过，继续读下一条或当前条
         if (currentIndex < 0) {
             currentIndex = 0
             playAtIndex(currentIndex)
@@ -93,12 +92,10 @@ class XReaderService : AccessibilityService() {
             currentIndex++
             playAtIndex(currentIndex)
         } else {
-            // 已经读到列表末尾，重读当前屏第一条
             playAtIndex(currentIndex)
         }
     }
 
-    /** 读上一条 */
     private fun playPrevious() {
         autoScrollJob?.cancel()
         if (currentIndex > 0 && playlist.isNotEmpty()) {
@@ -110,7 +107,6 @@ class XReaderService : AccessibilityService() {
         }
     }
 
-    /** 读下一条 */
     private fun playNext() {
         autoScrollJob?.cancel()
         isContinuousReading = true
@@ -122,13 +118,12 @@ class XReaderService : AccessibilityService() {
             return
         }
 
-        // 列表已到底：如果开启自动翻页则自动上滑抓取新推文
         if (autoPageEnabled) {
             ttsEngine.stop()
             updateMainButtonStyle()
             autoScrollJob = serviceScope.launch {
                 performAutoScrollUp()
-                delay(1100)
+                delay(900)
                 val beforeSize = playlist.size
                 enqueueScreenTweets()
                 if (playlist.size > beforeSize && currentIndex + 1 < playlist.size) {
@@ -159,9 +154,9 @@ class XReaderService : AccessibilityService() {
         }
         val tweet = playlist[index]
         readTweetWithCard(tweet) {
-            // 本条播完后停顿 400ms 自动播下一条
+            // 缩短条间停顿至 150ms，连读更紧凑
             autoScrollJob = serviceScope.launch {
-                delay(400)
+                delay(150)
                 if (isContinuousReading) {
                     playNext()
                 }
@@ -187,7 +182,6 @@ class XReaderService : AccessibilityService() {
         }
     }
 
-    /** 扫描当前屏幕，将未收录的推文按从上到下顺序追加到播放列表 */
     private fun enqueueScreenTweets() {
         val tweets = extractAllTweetsSorted()
         for (t in tweets) {
@@ -195,7 +189,6 @@ class XReaderService : AccessibilityService() {
                 playlist.add(t)
             }
         }
-        // 控制内存，最多保留最近 150 条
         while (playlist.size > 150) {
             playlist.removeAt(0)
             if (currentIndex > 0) currentIndex--
@@ -213,7 +206,7 @@ class XReaderService : AccessibilityService() {
             lineTo(x, endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 420))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 380))
             .build()
         dispatchGesture(gesture, null, null)
     }
@@ -251,18 +244,21 @@ class XReaderService : AccessibilityService() {
         if (node == null || !node.isVisibleToUser) return
 
         val cls = node.className?.toString() ?: ""
-        if (cls.contains("EditText", ignoreCase = true)) return
+        if (cls.contains("EditText", ignoreCase = true) || cls.contains("Button", ignoreCase = true)) return
 
-        val rawText = node.text?.toString()
+        // 优先取 text；部分详情页主推文节点文本可能在 contentDescription 中
+        val rawText = node.text?.toString()?.takeIf { it.isNotBlank() }
+            ?: if (cls.contains("TextView", ignoreCase = true)) node.contentDescription?.toString() else null
+
         if (!rawText.isNullOrBlank() && !TextCleaner.isNoiseNode(rawText)) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            if (rect.top > screenHeight * 0.09 &&
-                rect.bottom < screenHeight * 0.88 &&
-                rect.width() > screenWidth * 0.28
-            ) {
+            // 放宽顶部与宽度限制：只要底部在标题栏之下、顶部在底栏之上，且不在最左侧导航栏即可（修复顶部主推文与短推文被过滤）
+            val inVerticalRange = rect.bottom > screenHeight * 0.08 && rect.top < screenHeight * 0.88
+            val notInLeftNav = rect.left >= screenWidth * 0.08 || rect.width() > screenWidth * 0.25
+            if (inVerticalRange && notInLeftNav && rect.width() > 40) {
                 val cleaned = TextCleaner.clean(rawText)
-                if (cleaned.length >= 12) {
+                if (cleaned.length >= 6) {
                     out.add(rect.top to cleaned)
                 }
             }
@@ -344,7 +340,6 @@ class XReaderService : AccessibilityService() {
         windowManager.addView(scroll, params)
     }
 
-    /** 竖排三键悬浮控制条：上一条 / 朗读停止 / 下一条 */
     private fun showFloatingControls() {
         val density = resources.displayMetrics.density
         val mainSize = (50 * density).toInt()
@@ -402,13 +397,9 @@ class XReaderService : AccessibilityService() {
             y = (resources.displayMetrics.heightPixels * 0.42f).toInt()
         }
 
-        // 上一条按键点击
         prev.setOnClickListener { playPrevious() }
-
-        // 下一条按键点击
         next.setOnClickListener { playNext() }
 
-        // 主按钮支持单击、双击、长按 + 拖动整组悬浮条
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 if (isContinuousReading || ttsEngine.isSpeaking) {

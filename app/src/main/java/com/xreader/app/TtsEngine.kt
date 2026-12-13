@@ -27,7 +27,7 @@ class TtsEngine(private val context: Context) {
     @Volatile var isSpeaking: Boolean = false
         private set
 
-    @Volatile var speed: Float = 0.9f
+    @Volatile var speed: Float = 1.15f
     @Volatile var speakerId: Int = 0
 
     var lastPlayedText: String = ""
