@@ -1,7 +1,9 @@
 package com.xreader.app
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.graphics.Color
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
@@ -17,39 +19,47 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.*
-import kotlin.math.abs
 
 class XReaderService : AccessibilityService() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var ttsEngine: TtsEngine
-    private var bubbleView: TextView? = null
+
+    private var controlBar: LinearLayout? = null
+    private var btnPrev: TextView? = null
+    private var btnMain: TextView? = null
+    private var btnNext: TextView? = null
+
     private var cardView: View? = null
     private var tvEnglish: TextView? = null
     private var tvChinese: TextView? = null
 
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private var scrollDebounceJob: Job? = null
+    private var autoScrollJob: Job? = null
     private var translateJob: Job? = null
 
     private val speeds = listOf(0.8f, 0.9f, 1.0f, 1.15f)
     private var speedIndex = 1
 
-    private var autoReadEnabled = true
-    private var lastReadText = ""
+    private var autoPageEnabled = true
+    private var isContinuousReading = false
+
+    // 有序播放列表与当前索引（支持自由切上一条 / 下一条）
+    private val playlist = mutableListOf<String>()
+    private var currentIndex = -1
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         ttsEngine = TtsEngine(this)
 
-        showFloatingBubble()
+        showFloatingControls()
         initSubtitleCard()
 
         serviceScope.launch {
-            bubbleView?.text = "..."
+            btnMain?.text = "..."
             ttsEngine.init()
-            updateBubbleStyle()
+            updateMainButtonStyle()
         }
     }
 
@@ -57,28 +67,110 @@ class XReaderService : AccessibilityService() {
         val pkg = event?.packageName?.toString() ?: return
         val inX = (pkg == "com.twitter.android")
 
-        bubbleView?.visibility = if (inX) View.VISIBLE else View.GONE
+        controlBar?.visibility = if (inX) View.VISIBLE else View.GONE
         if (!inX) {
+            stopContinuousReading()
             cardView?.visibility = View.GONE
+        }
+    }
+
+    /** 开始或继续逐条连读 */
+    private fun startContinuousReading() {
+        isContinuousReading = true
+        enqueueScreenTweets()
+
+        if (playlist.isEmpty()) {
+            stopContinuousReading()
+            Toast.makeText(this, "当前屏幕未检测到可朗读的推文", Toast.LENGTH_SHORT).show()
             return
         }
 
-        if (autoReadEnabled && event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            scrollDebounceJob?.cancel()
-            scrollDebounceJob = serviceScope.launch {
-                delay(900)
-                val tweet = extractCenterTweet()
-                if (!tweet.isNullOrBlank() && tweet != lastReadText) {
-                    readTweetWithCard(tweet)
+        // 如果还没读过，从第 0 条开始；如果刚停过，继续读下一条或当前条
+        if (currentIndex < 0) {
+            currentIndex = 0
+            playAtIndex(currentIndex)
+        } else if (currentIndex + 1 < playlist.size) {
+            currentIndex++
+            playAtIndex(currentIndex)
+        } else {
+            // 已经读到列表末尾，重读当前屏第一条
+            playAtIndex(currentIndex)
+        }
+    }
+
+    /** 读上一条 */
+    private fun playPrevious() {
+        autoScrollJob?.cancel()
+        if (currentIndex > 0 && playlist.isNotEmpty()) {
+            currentIndex--
+            isContinuousReading = true
+            playAtIndex(currentIndex)
+        } else {
+            Toast.makeText(this, "已经是第一条了", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 读下一条 */
+    private fun playNext() {
+        autoScrollJob?.cancel()
+        isContinuousReading = true
+        enqueueScreenTweets()
+
+        if (currentIndex + 1 < playlist.size) {
+            currentIndex++
+            playAtIndex(currentIndex)
+            return
+        }
+
+        // 列表已到底：如果开启自动翻页则自动上滑抓取新推文
+        if (autoPageEnabled) {
+            ttsEngine.stop()
+            updateMainButtonStyle()
+            autoScrollJob = serviceScope.launch {
+                performAutoScrollUp()
+                delay(1100)
+                val beforeSize = playlist.size
+                enqueueScreenTweets()
+                if (playlist.size > beforeSize && currentIndex + 1 < playlist.size) {
+                    currentIndex++
+                    playAtIndex(currentIndex)
+                } else {
+                    stopContinuousReading()
+                    Toast.makeText(this@XReaderService, "没有下一条推文了", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            stopContinuousReading()
+            Toast.makeText(this, "当前屏已读完，请手动下滑", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopContinuousReading() {
+        isContinuousReading = false
+        autoScrollJob?.cancel()
+        ttsEngine.stop()
+        updateMainButtonStyle()
+    }
+
+    private fun playAtIndex(index: Int) {
+        if (!isContinuousReading || index !in playlist.indices) {
+            stopContinuousReading()
+            return
+        }
+        val tweet = playlist[index]
+        readTweetWithCard(tweet) {
+            // 本条播完后停顿 400ms 自动播下一条
+            autoScrollJob = serviceScope.launch {
+                delay(400)
+                if (isContinuousReading) {
+                    playNext()
                 }
             }
         }
     }
 
-    private fun readTweetWithCard(tweet: String) {
-        lastReadText = tweet
-        ttsEngine.speak(tweet)
-        bubbleView?.text = "停"
+    private fun readTweetWithCard(tweet: String, onFinished: () -> Unit) {
+        updateMainButtonStyle()
 
         tvEnglish?.text = tweet
         tvChinese?.text = "翻译中..."
@@ -89,65 +181,119 @@ class XReaderService : AccessibilityService() {
             val zh = Translator.enToZh(tweet)
             tvChinese?.text = zh
         }
+
+        ttsEngine.speak(tweet) {
+            onFinished()
+        }
+    }
+
+    /** 扫描当前屏幕，将未收录的推文按从上到下顺序追加到播放列表 */
+    private fun enqueueScreenTweets() {
+        val tweets = extractAllTweetsSorted()
+        for (t in tweets) {
+            if (!playlist.contains(t)) {
+                playlist.add(t)
+            }
+        }
+        // 控制内存，最多保留最近 150 条
+        while (playlist.size > 150) {
+            playlist.removeAt(0)
+            if (currentIndex > 0) currentIndex--
+        }
+    }
+
+    private fun performAutoScrollUp() {
+        val dm = resources.displayMetrics
+        val x = dm.widthPixels * 0.55f
+        val startY = dm.heightPixels * 0.72f
+        val endY = dm.heightPixels * 0.22f
+
+        val path = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 420))
+            .build()
+        dispatchGesture(gesture, null, null)
     }
 
     override fun onInterrupt() {
-        ttsEngine.stop()
+        stopContinuousReading()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         serviceScope.cancel()
         ttsEngine.release()
-        bubbleView?.let { runCatching { windowManager.removeView(it) } }
+        controlBar?.let { runCatching { windowManager.removeView(it) } }
         cardView?.let { runCatching { windowManager.removeView(it) } }
     }
 
-    private fun extractCenterTweet(): String? {
-        val root = rootInActiveWindow ?: return null
+    private fun extractAllTweetsSorted(): List<String> {
+        val root = rootInActiveWindow ?: return emptyList()
         val dm = resources.displayMetrics
-        val centerY = dm.heightPixels * 0.45f
-        val centerX = dm.widthPixels * 0.5f
+        val found = mutableListOf<Pair<Int, String>>()
+        traverseNodes(root, dm.widthPixels, dm.heightPixels, found)
 
-        val candidates = mutableListOf<Pair<Float, String>>()
-        traverseNodes(root, centerX, centerY, dm.heightPixels, candidates)
-        return candidates.minByOrNull { it.first }?.second
+        return found
+            .sortedBy { it.first }
+            .map { it.second }
+            .distinct()
     }
 
     private fun traverseNodes(
         node: AccessibilityNodeInfo?,
-        centerX: Float,
-        centerY: Float,
+        screenWidth: Int,
         screenHeight: Int,
-        out: MutableList<Pair<Float, String>>
+        out: MutableList<Pair<Int, String>>
     ) {
         if (node == null || !node.isVisibleToUser) return
+
+        val cls = node.className?.toString() ?: ""
+        if (cls.contains("EditText", ignoreCase = true)) return
 
         val rawText = node.text?.toString()
         if (!rawText.isNullOrBlank() && !TextCleaner.isNoiseNode(rawText)) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            if (rect.top > screenHeight * 0.12 && rect.bottom < screenHeight * 0.88 && rect.width() > 200) {
+            if (rect.top > screenHeight * 0.09 &&
+                rect.bottom < screenHeight * 0.88 &&
+                rect.width() > screenWidth * 0.28
+            ) {
                 val cleaned = TextCleaner.clean(rawText)
-                if (cleaned.length >= 15) {
-                    val dist = abs(rect.centerY() - centerY) + abs(rect.centerX() - centerX) * 0.5f
-                    out.add(dist to cleaned)
+                if (cleaned.length >= 12) {
+                    out.add(rect.top to cleaned)
                 }
             }
         }
 
         for (i in 0 until node.childCount) {
-            traverseNodes(node.getChild(i), centerX, centerY, screenHeight, out)
+            traverseNodes(node.getChild(i), screenWidth, screenHeight, out)
         }
     }
 
-    private fun updateBubbleStyle() {
-        bubbleView?.apply {
-            text = if (autoReadEnabled) "自" else "读"
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(if (autoReadEnabled) "#CC00BA7C" else "#CC1D9BF0"))
+    private fun updateMainButtonStyle() {
+        btnMain?.apply {
+            text = when {
+                isContinuousReading -> "停"
+                autoPageEnabled -> "连"
+                else -> "读"
             }
+            background = makeCircleBg(
+                when {
+                    isContinuousReading -> "#CCF4212E"
+                    autoPageEnabled -> "#CC00BA7C"
+                    else -> "#CC1D9BF0"
+                }
+            )
+        }
+    }
+
+    private fun makeCircleBg(hexColor: String): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(hexColor))
         }
     }
 
@@ -198,46 +344,87 @@ class XReaderService : AccessibilityService() {
         windowManager.addView(scroll, params)
     }
 
-    private fun showFloatingBubble() {
-        val sizePx = (52 * resources.displayMetrics.density).toInt()
-        val bubble = TextView(this).apply {
-            text = "自"
+    /** 竖排三键悬浮控制条：上一条 / 朗读停止 / 下一条 */
+    private fun showFloatingControls() {
+        val density = resources.displayMetrics.density
+        val mainSize = (50 * density).toInt()
+        val subSize = (42 * density).toInt()
+        val gap = (8 * density).toInt()
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        val prev = TextView(this).apply {
+            text = "上"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = makeCircleBg("#CC38444D")
+            layoutParams = LinearLayout.LayoutParams(subSize, subSize).apply {
+                bottomMargin = gap
+            }
+        }
+
+        val main = TextView(this).apply {
+            text = "连"
             textSize = 16f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(mainSize, mainSize).apply {
+                bottomMargin = gap
+            }
         }
 
+        val next = TextView(this).apply {
+            text = "下"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = makeCircleBg("#CC38444D")
+            layoutParams = LinearLayout.LayoutParams(subSize, subSize)
+        }
+
+        bar.addView(prev)
+        bar.addView(main)
+        bar.addView(next)
+
         val params = WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = resources.displayMetrics.widthPixels - sizePx - 24
-            y = resources.displayMetrics.heightPixels / 2
+            x = resources.displayMetrics.widthPixels - mainSize - (12 * density).toInt()
+            y = (resources.displayMetrics.heightPixels * 0.42f).toInt()
         }
 
+        // 上一条按键点击
+        prev.setOnClickListener { playPrevious() }
+
+        // 下一条按键点击
+        next.setOnClickListener { playNext() }
+
+        // 主按钮支持单击、双击、长按 + 拖动整组悬浮条
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                if (ttsEngine.isSpeaking) {
-                    ttsEngine.stop()
-                    updateBubbleStyle()
+                if (isContinuousReading || ttsEngine.isSpeaking) {
+                    stopContinuousReading()
                 } else {
-                    val tweet = extractCenterTweet()
-                    if (tweet != null) readTweetWithCard(tweet)
-                    else Toast.makeText(this@XReaderService, "未检测到推文", Toast.LENGTH_SHORT).show()
+                    startContinuousReading()
                 }
                 return true
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                autoReadEnabled = !autoReadEnabled
-                updateBubbleStyle()
+                autoPageEnabled = !autoPageEnabled
+                updateMainButtonStyle()
                 Toast.makeText(
                     this@XReaderService,
-                    if (autoReadEnabled) "已开启：划屏自动连读" else "已切换：手动点击朗读",
+                    if (autoPageEnabled) "已开启：读完自动上滑翻页连读" else "已切换：仅连续读完当前屏",
                     Toast.LENGTH_SHORT
                 ).show()
                 return true
@@ -253,7 +440,7 @@ class XReaderService : AccessibilityService() {
         var initX = 0; var initY = 0
         var touchX = 0f; var touchY = 0f
 
-        bubble.setOnTouchListener { _, event ->
+        main.setOnTouchListener { _, event ->
             gestureDetector.onTouchEvent(event)
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -263,14 +450,17 @@ class XReaderService : AccessibilityService() {
                 MotionEvent.ACTION_MOVE -> {
                     params.x = initX + (event.rawX - touchX).toInt()
                     params.y = initY + (event.rawY - touchY).toInt()
-                    windowManager.updateViewLayout(bubble, params)
+                    windowManager.updateViewLayout(bar, params)
                 }
             }
             true
         }
 
-        bubbleView = bubble
-        updateBubbleStyle()
-        windowManager.addView(bubble, params)
+        controlBar = bar
+        btnPrev = prev
+        btnMain = main
+        btnNext = next
+        updateMainButtonStyle()
+        windowManager.addView(bar, params)
     }
 }

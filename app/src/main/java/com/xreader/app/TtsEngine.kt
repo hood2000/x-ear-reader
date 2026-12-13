@@ -53,10 +53,13 @@ class TtsEngine(private val context: Context) {
         tts = OfflineTts(assetManager = context.assets, config = config)
     }
 
-    fun speak(fullText: String) {
+    fun speak(fullText: String, onComplete: (() -> Unit)? = null) {
         val engine = tts ?: return
         val sentences = TextCleaner.splitSentences(fullText)
-        if (sentences.isEmpty()) return
+        if (sentences.isEmpty()) {
+            onComplete?.invoke()
+            return
+        }
 
         stop()
         lastPlayedText = fullText
@@ -70,6 +73,7 @@ class TtsEngine(private val context: Context) {
             track.play()
 
             val audioQueue = Channel<FloatArray>(capacity = 2)
+            var completedNormally = false
 
             val producer = launch(Dispatchers.Default) {
                 for (sentence in sentences) {
@@ -91,6 +95,9 @@ class TtsEngine(private val context: Context) {
                     if (!isActive) break
                     track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
                 }
+                if (isActive) {
+                    completedNormally = true
+                }
             } finally {
                 producer.cancel()
                 withContext(NonCancellable) {
@@ -98,12 +105,13 @@ class TtsEngine(private val context: Context) {
                     releaseTrack(track)
                     abandonAudioFocus()
                 }
+                if (completedNormally && onComplete != null) {
+                    withContext(Dispatchers.Main) {
+                        onComplete()
+                    }
+                }
             }
         }
-    }
-
-    fun repeatLast() {
-        if (lastPlayedText.isNotEmpty()) speak(lastPlayedText)
     }
 
     fun stop() {
