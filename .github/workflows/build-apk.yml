@@ -17,15 +17,20 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Download Sherpa-ONNX AAR & Kokoro Model
+      - name: Download Sherpa-ONNX AAR & Kokoro int8 Model
         run: |
-          mkdir -p app/libs app/src/main/assets
-          curl -L -o app/libs/sherpa-onnx.aar \
+          mkdir -p app/libs app/src/main/assets/kokoro
+          curl -fL -o app/libs/sherpa-onnx.aar \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.10.42/sherpa-onnx-1.10.42.aar
-          curl -L -o kokoro.tar.bz2 \
-            https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2
-          tar -xjf kokoro.tar.bz2 -C app/src/main/assets/
-          rm kokoro.tar.bz2
+          if curl -fL -o kokoro.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2; then
+            tar -xjf kokoro.tar.bz2 --strip-components=1 -C app/src/main/assets/kokoro/
+          else
+            curl -fL -o kokoro.tar.bz2 \
+              https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2
+            tar -xjf kokoro.tar.bz2 --strip-components=1 -C app/src/main/assets/kokoro/
+          fi
+          rm -f kokoro.tar.bz2
 
       - name: Setup Gradle & Build APK
         uses: gradle/actions/setup-gradle@v4

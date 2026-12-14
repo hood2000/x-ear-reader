@@ -2,6 +2,7 @@ package com.xreader.app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -19,11 +20,17 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.*
+import java.util.ArrayDeque
 
 class XReaderService : AccessibilityService() {
 
+    companion object {
+        private const val X_PACKAGE = "com.twitter.android"
+    }
+
     private lateinit var windowManager: WindowManager
-    private lateinit var ttsEngine: TtsEngine
+    private lateinit var ttsManager: TtsManager
+    private lateinit var sharedPrefs: SharedPreferences
 
     private var controlBar: LinearLayout? = null
     private var btnPrev: TextView? = null
@@ -38,133 +45,211 @@ class XReaderService : AccessibilityService() {
     private var autoScrollJob: Job? = null
     private var translateJob: Job? = null
 
-    // 默认 1.15x，提供更流畅的语速档位
     private val speeds = listOf(1.0f, 1.15f, 1.3f, 1.5f, 0.85f)
     private var speedIndex = 1
 
     private var autoPageEnabled = true
     private var isContinuousReading = false
+    private var isInX = false
+    private var isAutoScrolling = false
 
-    private val playlist = mutableListOf<String>()
-    private var currentIndex = -1
+    // 当前页待读队列（切换页面立即清空，保证所见即所读）
+    private val pendingQueue = ArrayDeque<String>()
+    // 当前页已读去重集合（切换页面清空）
+    private val seenOnCurrentPage = LinkedHashSet<String>()
+    // 历史回放栈（专供 [上] 键回听）
+    private val historyStack = mutableListOf<String>()
+    private var historyCursor = -1
+
+    private var lastXWindowClass: String = ""
+
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == Prefs.KEY_TTS_MODE) {
+            ttsManager.mode = Prefs.getTtsMode(this)
+            ttsManager.warmupIfNeeded()
+        } else if (key == Prefs.KEY_SPEED) {
+            ttsManager.speed = Prefs.getSpeed(this)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        ttsEngine = TtsEngine(this)
-        ttsEngine.speed = speeds[speedIndex]
+        sharedPrefs = getSharedPreferences(Prefs.PREFS_NAME, MODE_PRIVATE)
+        sharedPrefs.registerOnSharedPreferenceChangeListener(prefListener)
+
+        ttsManager = TtsManager(this)
+        val savedSpeed = Prefs.getSpeed(this)
+        speedIndex = speeds.indexOfFirst { it == savedSpeed }.takeIf { it >= 0 } ?: 1
+        ttsManager.speed = speeds[speedIndex]
+        ttsManager.warmupIfNeeded()
 
         showFloatingControls()
         initSubtitleCard()
-
-        serviceScope.launch {
-            btnMain?.text = "..."
-            ttsEngine.init()
-            updateMainButtonStyle()
-        }
+        setOverlayVisible(false)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString() ?: return
-        val inX = (pkg == "com.twitter.android")
+        if (event == null) return
+        val pkg = event.packageName?.toString() ?: return
 
-        controlBar?.visibility = if (inX) View.VISIBLE else View.GONE
-        if (!inX) {
-            stopContinuousReading()
+        // 1. 严格前台检测：离开 X 立即隐藏并停止朗读
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (isTransientSystemPackage(pkg)) return
+
+            if (pkg != X_PACKAGE) {
+                if (isInX) {
+                    isInX = false
+                    stopAndClearFocus()
+                    setOverlayVisible(false)
+                }
+                return
+            }
+
+            // 进入 X 或在 X 内切换页面（如点进某条推文详情页 / 返回信息流）
+            if (!isInX) {
+                isInX = true
+                setOverlayVisible(true)
+            }
+
+            val cls = event.className?.toString() ?: ""
+            if (cls.isNotEmpty() && cls != lastXWindowClass && !cls.contains("Toast") && !cls.contains("Popup")) {
+                lastXWindowClass = cls
+                // 页面跳转：立刻打断旧音频并清空旧页面待读缓存
+                stopAndClearFocus()
+            }
+            return
+        }
+
+        // 2. 用户手动滚动页面时，清空尚未播放的旧队列，避免切到新位置还读旧缓存
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && pkg == X_PACKAGE) {
+            if (!isInX) {
+                isInX = true
+                setOverlayVisible(true)
+            }
+            if (!isAutoScrolling) {
+                pendingQueue.clear()
+            }
+        }
+    }
+
+    private fun isTransientSystemPackage(pkg: String): Boolean {
+        if (pkg == packageName) return true
+        if (pkg == "com.android.systemui") return true
+        val lower = pkg.lowercase()
+        return lower.contains("inputmethod") || lower.contains("gboard") ||
+            lower.contains("ime") || lower.contains("sogou") || lower.contains("baidu.input")
+    }
+
+    private fun setOverlayVisible(visible: Boolean) {
+        val v = if (visible) View.VISIBLE else View.GONE
+        controlBar?.visibility = v
+        if (!visible) {
             cardView?.visibility = View.GONE
         }
     }
 
+    private fun stopAndClearFocus() {
+        isContinuousReading = false
+        autoScrollJob?.cancel()
+        pendingQueue.clear()
+        seenOnCurrentPage.clear()
+        ttsManager.stop()
+        cardView?.visibility = View.GONE
+        updateMainButtonStyle()
+    }
+
+    /** 开始逐条连读（所见即所读：总是从当前屏幕最顶部的新推文开始） */
     private fun startContinuousReading() {
         isContinuousReading = true
-        enqueueScreenTweets()
+        pendingQueue.clear()
+        enqueueVisibleTweets()
 
-        if (playlist.isEmpty()) {
-            stopContinuousReading()
+        // 如果当前屏全部都读过，允许从当前屏第一条重读
+        if (pendingQueue.isEmpty()) {
+            seenOnCurrentPage.clear()
+            enqueueVisibleTweets()
+        }
+
+        if (pendingQueue.isEmpty()) {
+            isContinuousReading = false
+            updateMainButtonStyle()
             Toast.makeText(this, "当前屏幕未检测到可朗读的推文", Toast.LENGTH_SHORT).show()
             return
         }
 
-        if (currentIndex < 0) {
-            currentIndex = 0
-            playAtIndex(currentIndex)
-        } else if (currentIndex + 1 < playlist.size) {
-            currentIndex++
-            playAtIndex(currentIndex)
-        } else {
-            playAtIndex(currentIndex)
-        }
+        playNextFromQueue()
     }
 
+    /** [上] 键：从历史栈回放上一条 */
     private fun playPrevious() {
         autoScrollJob?.cancel()
-        if (currentIndex > 0 && playlist.isNotEmpty()) {
-            currentIndex--
+        if (historyCursor > 0 && historyStack.isNotEmpty()) {
+            historyCursor--
+            val prevTweet = historyStack[historyCursor]
             isContinuousReading = true
-            playAtIndex(currentIndex)
+            playTweet(prevTweet)
         } else {
             Toast.makeText(this, "已经是第一条了", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun playNext() {
+    /** [下] 键：直接跳到下一条 */
+    private fun playNextManual() {
         autoScrollJob?.cancel()
         isContinuousReading = true
-        enqueueScreenTweets()
 
-        if (currentIndex + 1 < playlist.size) {
-            currentIndex++
-            playAtIndex(currentIndex)
+        // 如果之前按过 [上] 在回看历史，先顺着历史往前走
+        if (historyCursor >= 0 && historyCursor + 1 < historyStack.size) {
+            historyCursor++
+            playTweet(historyStack[historyCursor])
             return
         }
 
+        playNextFromQueue()
+    }
+
+    private fun playNextFromQueue() {
+        if (!isContinuousReading || !isInX) {
+            stopContinuousReadingOnly()
+            return
+        }
+
+        if (pendingQueue.isEmpty()) {
+            enqueueVisibleTweets()
+        }
+
+        val nextTweet = pendingQueue.pollFirst()
+        if (nextTweet != null) {
+            seenOnCurrentPage.add(nextTweet)
+            recordToHistory(nextTweet)
+            playTweet(nextTweet)
+            return
+        }
+
+        // 当前屏已读完：若开启自动翻页则上滑抓新推文
         if (autoPageEnabled) {
-            ttsEngine.stop()
+            ttsManager.stop()
             updateMainButtonStyle()
             autoScrollJob = serviceScope.launch {
                 performAutoScrollUp()
                 delay(900)
-                val beforeSize = playlist.size
-                enqueueScreenTweets()
-                if (playlist.size > beforeSize && currentIndex + 1 < playlist.size) {
-                    currentIndex++
-                    playAtIndex(currentIndex)
+                if (!isContinuousReading || !isInX) return@launch
+                enqueueVisibleTweets()
+                if (pendingQueue.isNotEmpty()) {
+                    playNextFromQueue()
                 } else {
-                    stopContinuousReading()
-                    Toast.makeText(this@XReaderService, "没有下一条推文了", Toast.LENGTH_SHORT).show()
+                    stopContinuousReadingOnly()
+                    Toast.makeText(this@XReaderService, "当前页面已全部读完", Toast.LENGTH_SHORT).show()
                 }
             }
         } else {
-            stopContinuousReading()
+            stopContinuousReadingOnly()
             Toast.makeText(this, "当前屏已读完，请手动下滑", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun stopContinuousReading() {
-        isContinuousReading = false
-        autoScrollJob?.cancel()
-        ttsEngine.stop()
-        updateMainButtonStyle()
-    }
-
-    private fun playAtIndex(index: Int) {
-        if (!isContinuousReading || index !in playlist.indices) {
-            stopContinuousReading()
-            return
-        }
-        val tweet = playlist[index]
-        readTweetWithCard(tweet) {
-            // 缩短条间停顿至 150ms，连读更紧凑
-            autoScrollJob = serviceScope.launch {
-                delay(150)
-                if (isContinuousReading) {
-                    playNext()
-                }
-            }
-        }
-    }
-
-    private fun readTweetWithCard(tweet: String, onFinished: () -> Unit) {
+    private fun playTweet(tweet: String) {
         updateMainButtonStyle()
 
         tvEnglish?.text = tweet
@@ -177,25 +262,57 @@ class XReaderService : AccessibilityService() {
             tvChinese?.text = zh
         }
 
-        ttsEngine.speak(tweet) {
-            onFinished()
+        // 后台提前预合成队列里的下一条，做到切条零延迟
+        pendingQueue.peekFirst()?.let { upcoming ->
+            ttsManager.prefetch(upcoming)
         }
+
+        ttsManager.speak(
+            text = tweet,
+            onFallbackToOffline = {
+                Toast.makeText(this, "在线语音暂不可用，已切换离线语音", Toast.LENGTH_SHORT).show()
+            },
+            onComplete = {
+                if (isContinuousReading && isInX) {
+                    autoScrollJob = serviceScope.launch {
+                        delay(120)
+                        playNextFromQueue()
+                    }
+                } else {
+                    updateMainButtonStyle()
+                }
+            }
+        )
     }
 
-    private fun enqueueScreenTweets() {
-        val tweets = extractAllTweetsSorted()
-        for (t in tweets) {
-            if (!playlist.contains(t)) {
-                playlist.add(t)
+    private fun stopContinuousReadingOnly() {
+        isContinuousReading = false
+        autoScrollJob?.cancel()
+        ttsManager.stop()
+        updateMainButtonStyle()
+    }
+
+    private fun recordToHistory(tweet: String) {
+        if (historyStack.lastOrNull() != tweet) {
+            historyStack.add(tweet)
+            if (historyStack.size > 80) {
+                historyStack.removeAt(0)
             }
         }
-        while (playlist.size > 150) {
-            playlist.removeAt(0)
-            if (currentIndex > 0) currentIndex--
+        historyCursor = historyStack.lastIndex
+    }
+
+    private fun enqueueVisibleTweets() {
+        val tweets = extractAllTweetsSorted()
+        for (t in tweets) {
+            if (!seenOnCurrentPage.contains(t) && !pendingQueue.contains(t)) {
+                pendingQueue.addLast(t)
+            }
         }
     }
 
     private fun performAutoScrollUp() {
+        isAutoScrolling = true
         val dm = resources.displayMetrics
         val x = dm.widthPixels * 0.55f
         val startY = dm.heightPixels * 0.72f
@@ -206,60 +323,100 @@ class XReaderService : AccessibilityService() {
             lineTo(x, endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 380))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 360))
             .build()
-        dispatchGesture(gesture, null, null)
+        dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                serviceScope.launch {
+                    delay(250)
+                    isAutoScrolling = false
+                }
+            }
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                isAutoScrolling = false
+            }
+        }, null)
     }
 
     override fun onInterrupt() {
-        stopContinuousReading()
+        stopContinuousReadingOnly()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        sharedPrefs.unregisterOnSharedPreferenceChangeListener(prefListener)
         serviceScope.cancel()
-        ttsEngine.release()
+        ttsManager.release()
         controlBar?.let { runCatching { windowManager.removeView(it) } }
         cardView?.let { runCatching { windowManager.removeView(it) } }
     }
 
+    private data class CandidateNode(val top: Int, val isDirectText: Boolean, val text: String)
+
+    /** 全面抓取当前屏幕的推文（兼容传统 TextView 与 Jetpack Compose 主推文 View），并去重 */
     private fun extractAllTweetsSorted(): List<String> {
         val root = rootInActiveWindow ?: return emptyList()
-        val dm = resources.displayMetrics
-        val found = mutableListOf<Pair<Int, String>>()
-        traverseNodes(root, dm.widthPixels, dm.heightPixels, found)
+        if (root.packageName?.toString() != X_PACKAGE) return emptyList()
 
-        return found
-            .sortedBy { it.first }
-            .map { it.second }
-            .distinct()
+        val dm = resources.displayMetrics
+        val rawCandidates = mutableListOf<CandidateNode>()
+        traverseNodes(root, dm.widthPixels, dm.heightPixels, rawCandidates)
+
+        val sorted = rawCandidates.sortedBy { it.top }
+
+        // 智能去重：如果父容器 contentDescription 与子 TextView 重叠，优先保留更干净的直接文本
+        val result = mutableListOf<CandidateNode>()
+        for (cand in sorted) {
+            val existingIdx = result.indexOfFirst { prev ->
+                prev.text == cand.text ||
+                    prev.text.contains(cand.text, ignoreCase = true) ||
+                    cand.text.contains(prev.text, ignoreCase = true)
+            }
+            if (existingIdx < 0) {
+                result.add(cand)
+            } else {
+                val prev = result[existingIdx]
+                // 优先保留 isDirectText；同类型保留信息更完整的
+                if (!prev.isDirectText && cand.isDirectText) {
+                    result[existingIdx] = cand
+                } else if (prev.isDirectText == cand.isDirectText && cand.text.length > prev.text.length) {
+                    result[existingIdx] = cand
+                }
+            }
+        }
+        return result.map { it.text }
     }
 
     private fun traverseNodes(
         node: AccessibilityNodeInfo?,
         screenWidth: Int,
         screenHeight: Int,
-        out: MutableList<Pair<Int, String>>
+        out: MutableList<CandidateNode>
     ) {
         if (node == null || !node.isVisibleToUser) return
 
         val cls = node.className?.toString() ?: ""
-        if (cls.contains("EditText", ignoreCase = true) || cls.contains("Button", ignoreCase = true)) return
+        if (cls.contains("EditText", ignoreCase = true) ||
+            cls.contains("Button", ignoreCase = true) ||
+            cls.contains("ImageView", ignoreCase = true)
+        ) {
+            return
+        }
 
-        // 优先取 text；部分详情页主推文节点文本可能在 contentDescription 中
-        val rawText = node.text?.toString()?.takeIf { it.isNotBlank() }
-            ?: if (cls.contains("TextView", ignoreCase = true)) node.contentDescription?.toString() else null
+        val directText = node.text?.toString()?.takeIf { it.isNotBlank() }
+        val descText = if (directText == null) node.contentDescription?.toString()?.takeIf { it.isNotBlank() } else null
+        val chosen = directText ?: descText
 
-        if (!rawText.isNullOrBlank() && !TextCleaner.isNoiseNode(rawText)) {
+        if (chosen != null && !TextCleaner.isNoiseNode(chosen)) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            // 放宽顶部与宽度限制：只要底部在标题栏之下、顶部在底栏之上，且不在最左侧导航栏即可（修复顶部主推文与短推文被过滤）
-            val inVerticalRange = rect.bottom > screenHeight * 0.08 && rect.top < screenHeight * 0.88
-            val notInLeftNav = rect.left >= screenWidth * 0.08 || rect.width() > screenWidth * 0.25
-            if (inVerticalRange && notInLeftNav && rect.width() > 40) {
-                val cleaned = TextCleaner.clean(rawText)
-                if (cleaned.length >= 6) {
-                    out.add(rect.top to cleaned)
+            // 放宽顶部与宽度限制，确保第一级主推文和短推文都能被捕获
+            val inVerticalRange = rect.bottom > screenHeight * 0.07 && rect.top < screenHeight * 0.89
+            val notLeftNav = rect.left >= screenWidth * 0.08 || rect.width() > screenWidth * 0.22
+            if (inVerticalRange && notLeftNav && rect.width() > 36) {
+                val cleaned = TextCleaner.clean(chosen)
+                if (cleaned.length >= 6 && !TextCleaner.isNoiseNode(cleaned)) {
+                    out.add(CandidateNode(rect.top, directText != null, cleaned))
                 }
             }
         }
@@ -349,6 +506,7 @@ class XReaderService : AccessibilityService() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
         }
 
         val prev = TextView(this).apply {
@@ -398,12 +556,12 @@ class XReaderService : AccessibilityService() {
         }
 
         prev.setOnClickListener { playPrevious() }
-        next.setOnClickListener { playNext() }
+        next.setOnClickListener { playNextManual() }
 
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                if (isContinuousReading || ttsEngine.isSpeaking) {
-                    stopContinuousReading()
+                if (isContinuousReading || ttsManager.isSpeaking) {
+                    stopContinuousReadingOnly()
                 } else {
                     startContinuousReading()
                 }
@@ -423,8 +581,10 @@ class XReaderService : AccessibilityService() {
 
             override fun onLongPress(e: MotionEvent) {
                 speedIndex = (speedIndex + 1) % speeds.size
-                ttsEngine.speed = speeds[speedIndex]
-                Toast.makeText(this@XReaderService, "语速：${ttsEngine.speed}x", Toast.LENGTH_SHORT).show()
+                val newSpeed = speeds[speedIndex]
+                ttsManager.speed = newSpeed
+                Prefs.setSpeed(this@XReaderService, newSpeed)
+                Toast.makeText(this@XReaderService, "语速：${newSpeed}x", Toast.LENGTH_SHORT).show()
             }
         })
 
